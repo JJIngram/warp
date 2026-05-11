@@ -1,12 +1,65 @@
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Result};
+use chrono::{TimeZone, Utc};
 use warp_core::safe_warn;
+
+use crate::util::time_format::format_approx_duration_from_now_utc;
 
 #[cfg(test)]
 #[path = "git_tests.rs"]
 mod tests;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitBlameLine {
+    pub line_number: usize,
+    pub author: String,
+    pub time_ago: String,
+    pub summary: String,
+    pub full_message: String,
+    pub commit_sha: String,
+    pub commit_url: Option<String>,
+    pub pull_request_url: Option<String>,
+}
+
+impl GitBlameLine {
+    pub fn inline_text(&self) -> String {
+        format!("{} • {} • {}", self.author, self.time_ago, self.summary)
+    }
+
+    pub fn tooltip_text(&self) -> String {
+        let mut details = format!(
+            "{}\n{}\n{}\n\n{}",
+            self.author,
+            self.time_ago,
+            self.short_commit_sha(),
+            self.full_message.trim()
+        );
+
+        if let Some(commit_url) = &self.commit_url {
+            details.push_str("\n\nCommit: ");
+            details.push_str(commit_url);
+        }
+
+        if let Some(pull_request_url) = &self.pull_request_url {
+            details.push_str("\nPR: ");
+            details.push_str(pull_request_url);
+        }
+
+        details
+    }
+
+    pub fn preferred_url(&self) -> Option<&str> {
+        self.pull_request_url
+            .as_deref()
+            .or(self.commit_url.as_deref())
+    }
+
+    pub fn short_commit_sha(&self) -> &str {
+        self.commit_sha.get(..8).unwrap_or(&self.commit_sha)
+    }
+}
 
 /// Runs a git command and returns the output as a string.
 /// Thin wrapper over [`run_git_command_with_env`] with no `PATH` override.
@@ -74,6 +127,208 @@ pub async fn run_git_command_with_env(
     _path_env: Option<&str>,
 ) -> Result<String> {
     Err(anyhow!("Not supported on wasm"))
+}
+
+#[cfg(feature = "local_fs")]
+pub async fn blame_file(file_path: &Path) -> Result<Vec<GitBlameLine>> {
+    let parent = file_path
+        .parent()
+        .ok_or_else(|| anyhow!("Cannot run git blame for path without parent"))?;
+    let repo_root = run_git_command(parent, &["rev-parse", "--show-toplevel"]).await?;
+    let repo_root = PathBuf::from(repo_root.trim());
+    let relative_path = file_path
+        .strip_prefix(&repo_root)
+        .unwrap_or(file_path)
+        .to_string_lossy()
+        .to_string();
+
+    let remote_web_url = run_git_command(&repo_root, &["remote", "get-url", "origin"])
+        .await
+        .ok()
+        .and_then(|remote| github_web_url_from_remote(remote.trim()));
+
+    let messages = load_commit_messages_for_path(&repo_root, &relative_path)
+        .await
+        .unwrap_or_default();
+    let blame_output = run_git_command(
+        &repo_root,
+        &[
+            "blame",
+            "--line-porcelain",
+            "--date=unix",
+            "--",
+            &relative_path,
+        ],
+    )
+    .await?;
+
+    Ok(parse_git_blame_porcelain(
+        &blame_output,
+        &messages,
+        remote_web_url.as_deref(),
+    ))
+}
+
+#[cfg(not(feature = "local_fs"))]
+pub async fn blame_file(_file_path: &Path) -> Result<Vec<GitBlameLine>> {
+    Err(anyhow!("Not supported on wasm"))
+}
+
+#[cfg(feature = "local_fs")]
+async fn load_commit_messages_for_path(
+    repo_root: &Path,
+    relative_path: &str,
+) -> Result<HashMap<String, String>> {
+    let output = run_git_command(
+        repo_root,
+        &["log", "--format=%H%x1f%B%x1e", "--", relative_path],
+    )
+    .await?;
+    Ok(parse_git_log_messages(&output))
+}
+
+fn parse_git_log_messages(output: &str) -> HashMap<String, String> {
+    output
+        .split('\x1e')
+        .filter_map(|record| {
+            let record = record.trim_matches('\n');
+            let (sha, message) = record.split_once('\x1f')?;
+            let sha = sha.trim();
+            if sha.is_empty() {
+                None
+            } else {
+                Some((sha.to_string(), message.trim().to_string()))
+            }
+        })
+        .collect()
+}
+
+#[derive(Default)]
+struct PartialBlameLine {
+    commit_sha: String,
+    final_line_number: usize,
+    author: String,
+    author_time: Option<i64>,
+    summary: String,
+}
+
+fn parse_git_blame_porcelain(
+    output: &str,
+    commit_messages: &HashMap<String, String>,
+    remote_web_url: Option<&str>,
+) -> Vec<GitBlameLine> {
+    let mut lines = Vec::new();
+    let mut current = PartialBlameLine::default();
+
+    for line in output.lines() {
+        if let Some(content) = line.strip_prefix('\t') {
+            let full_message = commit_messages
+                .get(&current.commit_sha)
+                .filter(|message| !message.trim().is_empty())
+                .cloned()
+                .unwrap_or_else(|| current.summary.clone());
+            let commit_url = remote_web_url
+                .filter(|_| !is_uncommitted_sha(&current.commit_sha))
+                .map(|remote| format!("{remote}/commit/{}", current.commit_sha));
+            let pull_request_url = remote_web_url
+                .and_then(|remote| extract_github_pull_request_url(&full_message, remote));
+
+            lines.push(GitBlameLine {
+                line_number: current.final_line_number,
+                author: if current.author.trim().is_empty() {
+                    "Unknown author".to_string()
+                } else {
+                    current.author.clone()
+                },
+                time_ago: current
+                    .author_time
+                    .and_then(|timestamp| Utc.timestamp_opt(timestamp, 0).single())
+                    .map(format_approx_duration_from_now_utc)
+                    .unwrap_or_else(|| "unknown date".to_string()),
+                summary: if current.summary.trim().is_empty() {
+                    content.trim().to_string()
+                } else {
+                    current.summary.clone()
+                },
+                full_message,
+                commit_sha: current.commit_sha.clone(),
+                commit_url,
+                pull_request_url,
+            });
+
+            current = PartialBlameLine::default();
+            continue;
+        }
+
+        if let Some((sha, final_line_number)) = parse_blame_header(line) {
+            current.commit_sha = sha.to_string();
+            current.final_line_number = final_line_number;
+        } else if let Some(author) = line.strip_prefix("author ") {
+            current.author = author.to_string();
+        } else if let Some(author_time) = line.strip_prefix("author-time ") {
+            current.author_time = author_time.parse::<i64>().ok();
+        } else if let Some(summary) = line.strip_prefix("summary ") {
+            current.summary = summary.to_string();
+        }
+    }
+
+    lines
+}
+
+fn parse_blame_header(line: &str) -> Option<(&str, usize)> {
+    let mut parts = line.split_whitespace();
+    let sha = parts.next()?;
+    if sha.len() < 7 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let _original_line_number = parts.next()?;
+    let final_line_number = parts.next()?.parse::<usize>().ok()?;
+    Some((sha, final_line_number))
+}
+
+fn is_uncommitted_sha(sha: &str) -> bool {
+    sha.chars().all(|c| c == '0')
+}
+
+fn github_web_url_from_remote(remote: &str) -> Option<String> {
+    let without_suffix = remote.strip_suffix(".git").unwrap_or(remote);
+    if let Some(path) = without_suffix.strip_prefix("git@github.com:") {
+        return Some(format!("https://github.com/{path}"));
+    }
+    if let Some(path) = without_suffix.strip_prefix("ssh://git@github.com/") {
+        return Some(format!("https://github.com/{path}"));
+    }
+    if without_suffix.starts_with("https://github.com/") {
+        return Some(without_suffix.to_string());
+    }
+    None
+}
+
+fn extract_github_pull_request_url(message: &str, remote_web_url: &str) -> Option<String> {
+    if let Some(index) = message.find("/pull/") {
+        let start = message[..index]
+            .rfind("https://github.com/")
+            .or_else(|| message[..index].rfind("http://github.com/"))?;
+        let url = message[start..]
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_matches(|c: char| matches!(c, ')' | ']' | ',' | '.'));
+        if !url.is_empty() {
+            return Some(url.to_string());
+        }
+    }
+
+    message
+        .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | ',' | '.'))
+        .find_map(|token| {
+            let number = token.strip_prefix('#')?;
+            if number.chars().all(|c| c.is_ascii_digit()) && !number.is_empty() {
+                Some(format!("{remote_web_url}/pull/{number}"))
+            } else {
+                None
+            }
+        })
 }
 
 /// Returns the set of local branch names for the repo at `repo_path`.

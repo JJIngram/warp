@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")"/.. && pwd)"
+cd "${REPO_ROOT}"
+
+if [[ "$(uname -s)" != "Darwin" ]]; then
+  echo "scripts/bundle is only for installing a macOS .app bundle for Spotlight." >&2
+  echo "Use ./script/bundle on this platform." >&2
+  exit 1
+fi
+
+PROFILE_DIR="debug"
+ARGS=("$@")
+
+index=0
+while [[ "$index" -lt "${#ARGS[@]}" ]]; do
+  arg="${ARGS[$index]}"
+  case "$arg" in
+    --release)
+      PROFILE_DIR="release"
+      ;;
+    --profile)
+      next_index=$((index + 1))
+      if [[ "$next_index" -ge "${#ARGS[@]}" ]]; then
+        echo "Error: --profile requires a value" >&2
+        exit 1
+      fi
+      PROFILE_DIR="${ARGS[$next_index]}"
+      index=$next_index
+      ;;
+  esac
+  index=$((index + 1))
+done
+
+./script/run --dont-open "$@"
+
+BUNDLE_DIR="target/${PROFILE_DIR}/bundle/osx"
+if [[ ! -d "$BUNDLE_DIR" ]]; then
+  echo "Expected bundle directory does not exist: $BUNDLE_DIR" >&2
+  exit 1
+fi
+
+shopt -s nullglob
+APP_CANDIDATES=("$BUNDLE_DIR"/Warp*.app)
+if [[ "${#APP_CANDIDATES[@]}" -eq 0 ]]; then
+  echo "No Warp .app bundle found in $BUNDLE_DIR" >&2
+  exit 1
+fi
+APP_PATH="$(ls -td "${APP_CANDIDATES[@]}" | head -n 1)"
+
+INSTALL_DIR="${WARP_SPOTLIGHT_APP_DIR:-$HOME/Applications}"
+mkdir -p "$INSTALL_DIR"
+
+DEST_PATH="${INSTALL_DIR}/$(basename "$APP_PATH")"
+rm -rf "$DEST_PATH"
+cp -R "$APP_PATH" "$DEST_PATH"
+
+# Nudge Launch Services / Spotlight to notice the app sooner.
+touch "$DEST_PATH"
+mdimport "$DEST_PATH" >/dev/null 2>&1 || true
+
+echo "Installed $(basename "$DEST_PATH") to $INSTALL_DIR"
+echo "Open it with: open \"$DEST_PATH\""

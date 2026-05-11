@@ -27,6 +27,7 @@ use crate::{
     features::FeatureFlag,
     notebooks::editor::rich_text_styles,
     settings::{AppEditorSettings, FontSettings},
+    util::git::GitBlameLine,
     view_components::find::FindDirection,
 };
 use ai::diff_validation::DiffDelta;
@@ -283,6 +284,7 @@ pub struct CodeEditorView {
     show_find_references_provider: Box<dyn ShowFindReferencesCardProvider>,
     /// The offset where find references card is anchored (if showing).
     find_references_anchor_offset: Option<CharOffset>,
+    git_blame: Rc<HashMap<usize, GitBlameLine>>,
     window_id: WindowId,
 }
 
@@ -426,6 +428,7 @@ impl CodeEditorView {
             ),
             show_find_references_provider: render_options.show_find_references_provider,
             find_references_anchor_offset: None,
+            git_blame: Rc::new(HashMap::new()),
             window_id: ctx.window_id(),
         }
     }
@@ -617,10 +620,12 @@ impl CodeEditorView {
             false,
             self.model.as_ref(ctx).diff_navigation_state().clone(),
             None,
+            None,
             Default::default(),
             Default::default(),
             Default::default(),
             vec![],
+            Default::default(),
             false,
             self.display_options.gutter_hover_target,
             self.comment_save_position_id.clone(),
@@ -788,6 +793,16 @@ impl CodeEditorView {
         provider: impl ShowFindReferencesCardProvider,
     ) {
         self.show_find_references_provider = Box::new(provider);
+    }
+
+    pub fn set_git_blame(&mut self, blame: Vec<GitBlameLine>, ctx: &mut ViewContext<Self>) {
+        self.git_blame = Rc::new(
+            blame
+                .into_iter()
+                .map(|line| (line.line_number, line))
+                .collect(),
+        );
+        ctx.notify();
     }
 
     pub fn set_find_highlights(
@@ -2137,6 +2152,17 @@ impl View for CodeEditorView {
         };
 
         let line_number_config = self.line_number_config(app);
+        let focused_line_number = focused.then(|| {
+            let model = self.model.as_ref(app);
+            let buffer = model.buffer().as_ref(app);
+            let row = model
+                .selections(app)
+                .first()
+                .head
+                .to_buffer_point(buffer)
+                .row as usize;
+            row.saturating_sub(1) + self.display_options.starting_line_number.unwrap_or(1)
+        });
 
         let diff_status = if self.display_options.can_show_diff_ui {
             self.model.as_ref(app).diff_status(app)
@@ -2209,10 +2235,12 @@ impl View for CodeEditorView {
             } else {
                 None
             },
+            focused_line_number,
             self.display_options.diff_hunk_as_context,
             self.display_options.revert_diff_hunk,
             self.display_options.comment_button,
             self.comment_locations.clone(),
+            self.git_blame.clone(),
             self.display_options.expand_diff_indicator_width_on_hover,
             self.display_options.gutter_hover_target,
             self.comment_save_position_id.clone(),
@@ -2261,6 +2289,7 @@ impl View for CodeEditorView {
         .with_horizontal_scrollbar(self.display_options.horizontal_scrollbar_appearance)
         .with_vertical_scrollbar(self.display_options.vertical_scrollbar_appearance)
         .with_propagate_mousewheel_if_not_handled(true)
+        .with_always_handle_events_first(false)
         .finish();
 
         let inner = match self.display_options.vertical_expansion_behavior {

@@ -1224,6 +1224,7 @@ impl LocalCodeEditorView {
     fn on_file_loaded(&mut self, ctx: &mut ViewContext<Self>) {
         self.apply_diffs_if_any(ctx);
         self.file_loaded.set();
+        self.load_git_blame(ctx);
 
         // Apply any pending scroll position that was set before the file finished loading.
         if let Some(position) = self.pending_scroll_on_load.take() {
@@ -1232,6 +1233,38 @@ impl LocalCodeEditorView {
                 editor.set_pending_scroll(ScrollTrigger::new(position, version));
             });
         }
+    }
+
+    fn load_git_blame(&self, ctx: &mut ViewContext<Self>) {
+        let Some(path) = self.file_path().map(Path::to_path_buf) else {
+            return;
+        };
+
+        ctx.spawn(
+            async move {
+                let blame = crate::util::git::blame_file(&path).await;
+                (path, blame)
+            },
+            |me, (path, blame), ctx| {
+                if me.file_path() != Some(path.as_path()) {
+                    return;
+                }
+
+                match blame {
+                    Ok(blame) => {
+                        me.editor.update(ctx, |editor, ctx| {
+                            editor.set_git_blame(blame, ctx);
+                        });
+                    }
+                    Err(err) => {
+                        log::debug!("Failed to load git blame for {}: {err}", path.display());
+                        me.editor.update(ctx, |editor, ctx| {
+                            editor.set_git_blame(Vec::new(), ctx);
+                        });
+                    }
+                }
+            },
+        );
     }
 
     /// Updates the enablement state of the visible "add as context" gutter button based on the file state.
@@ -1526,6 +1559,7 @@ impl LocalCodeEditorView {
                     }
                 }
                 GlobalBufferModelEvent::FileSaved { .. } => {
+                    me.load_git_blame(ctx);
                     ctx.emit(LocalCodeEditorEvent::FileSaved);
                 }
                 GlobalBufferModelEvent::FailedToSave { error, .. } => {

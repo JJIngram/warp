@@ -2,11 +2,14 @@ mod gutter_button;
 pub use gutter_button::{AddAsContextButton, CommentButton, RevertHunkButton};
 
 use std::{
+    collections::HashMap,
     ops::Range,
+    rc::Rc,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
+    time::Duration,
 };
 
 use parking_lot::Mutex;
@@ -17,6 +20,7 @@ use pathfinder_geometry::{
 };
 use warp_core::ui::{
     appearance::Appearance,
+    icons::Icon,
     theme::{color::internal_colors, Fill},
 };
 use warp_editor::{
@@ -34,9 +38,10 @@ use warp_editor::{
 use warpui::{
     elements::{
         new_scrollable::{NewScrollableElement, ScrollableAxis},
-        Align, Axis, Border, ChildAnchor, ConstrainedBox, Container, CornerRadius, Empty, F32Ext,
-        Flex, MainAxisSize, OffsetPositioning, ParentAnchor, ParentElement, ParentOffsetBounds,
-        Point, Radius, ScrollData, Stack, Text, ZIndex,
+        Align, Axis, Border, ChildAnchor, ClippedScrollStateHandle, ClippedScrollable,
+        ConstrainedBox, Container, CornerRadius, CrossAxisAlignment, Empty, F32Ext, Flex,
+        MainAxisAlignment, MainAxisSize, OffsetPositioning, ParentAnchor, ParentElement,
+        ParentOffsetBounds, Point, Radius, ScrollData, ScrollbarWidth, Stack, Text, ZIndex,
     },
     event::DispatchedEvent,
     fonts::FamilyId,
@@ -49,6 +54,7 @@ use warpui::{
 use super::diff::{DiffHunkDisplay, DiffStatus};
 use super::model::DiffNavigationState;
 use crate::code::editor::element::gutter_button::GutterButton;
+use crate::util::git::GitBlameLine;
 use crate::{
     code::editor::{
         line::EditorLineLocation,
@@ -62,6 +68,12 @@ use warpui::elements::{Hoverable, MouseStateHandle};
 pub const GUTTER_WIDTH: f32 = 94.;
 const VERTICAL_DIFF_HUNK_INDICATOR_WIDTH: f32 = 3.;
 const VERTICAL_DIFF_HUNK_INDICATOR_HOVERED_WIDTH: f32 = 8.;
+const BLAME_LABEL_GAP: f32 = 24.;
+const BLAME_LABEL_MAX_WIDTH: f32 = 320.;
+const BLAME_LABEL_PADDING_COLUMNS: f32 = 3.;
+const BLAME_CARD_WIDTH: f32 = 360.;
+const BLAME_DESCRIPTION_MAX_LINES: f32 = 10.;
+const BLAME_POPUP_HOVER_DELAY_MS: u64 = 450;
 
 fn highlight_element(appearance: &Appearance) -> Box<dyn Element> {
     let border_color = appearance.theme().accent();
@@ -160,8 +172,10 @@ impl<V: EditorView> Element for InnerEditor<V> {
 
 struct GutterElement {
     element: Box<dyn Element>,
+    blame_annotation: Option<Box<dyn Element>>,
     offset: Pixels,
     height: f32,
+    content_width: f32,
     hovered: bool,
     line: EditorLineLocation,
     element_type: GutterElementType,
@@ -307,6 +321,10 @@ pub struct EditorWrapperState {
     /// Tracks the line range where the add context button was last clicked,
     /// so we don't show the button again until a different range is hovered.
     last_clicked_range: Mutex<Option<Range<LineCount>>>,
+    /// Mouse states for visible git blame annotations, keyed by 1-indexed line number.
+    blame_mouse_states: Mutex<HashMap<usize, MouseStateHandle>>,
+    /// Scroll states for visible git blame cards, keyed by 1-indexed line number.
+    blame_scroll_states: Mutex<HashMap<usize, ClippedScrollStateHandle>>,
 }
 
 impl EditorWrapperState {
@@ -323,6 +341,22 @@ impl EditorWrapperState {
     /// Check if a range has been clicked
     pub fn is_range_clicked(&self, range: &Range<LineCount>) -> bool {
         self.last_clicked_range.lock().as_ref() == Some(range)
+    }
+
+    pub fn blame_mouse_state(&self, line_number: usize) -> MouseStateHandle {
+        self.blame_mouse_states
+            .lock()
+            .entry(line_number)
+            .or_default()
+            .clone()
+    }
+
+    pub fn blame_scroll_state(&self, line_number: usize) -> ClippedScrollStateHandle {
+        self.blame_scroll_states
+            .lock()
+            .entry(line_number)
+            .or_default()
+            .clone()
     }
 }
 
@@ -390,6 +424,8 @@ pub struct EditorWrapper<V: EditorView> {
     diff_navigation_state: DiffNavigationState,
     /// The line range of the focused diff hunk (if any)
     focused_diff_line_range: Option<Range<LineCount>>,
+    /// The 1-indexed line number that currently has editor focus.
+    focused_line_number: Option<usize>,
     should_handle_scroll_wheel: bool,
     /// This helps us handle events properly on stacks. A stack will always
     /// put its children on higher z-indexes than its origin, so a hit test using the standard
@@ -409,6 +445,7 @@ pub struct EditorWrapper<V: EditorView> {
     /// Lines with saved comments attached. These lines always have an
     /// indicator in the gutter element.
     saved_comments: Vec<SavedComment>,
+    git_blame: Rc<HashMap<usize, GitBlameLine>>,
     gutter_element_hover_target: GutterHoverTarget,
     expand_diff_indicator_width_on_hover: bool,
     comment_save_position_id: String,
@@ -418,6 +455,15 @@ pub struct EditorWrapper<V: EditorView> {
 }
 
 impl<V: EditorView> EditorWrapper<V> {
+    fn block_content_width(model: &RenderState, block: &dyn RenderableBlock) -> f32 {
+        let viewport_item = block.viewport_item();
+        let content = model.content();
+        content
+            .block_at_offset(viewport_item.block_offset())
+            .map(|block| block.item.content_width().as_f32())
+            .unwrap_or_else(|| viewport_item.content_size.x())
+    }
+
     fn paint_removed_line_overlays(
         &self,
         origin: Vector2F,
@@ -504,10 +550,12 @@ impl<V: EditorView> EditorWrapper<V> {
         should_handle_scroll_wheel: bool,
         diff_navigation_state: DiffNavigationState,
         focused_diff_line_range: Option<Range<LineCount>>,
+        focused_line_number: Option<usize>,
         add_diff_as_context_button: Option<AddAsContextButton>,
         revert_hunk_button: Option<RevertHunkButton>,
         comment_button: Option<CommentButton>,
         saved_comments: Vec<SavedComment>,
+        git_blame: Rc<HashMap<usize, GitBlameLine>>,
         expand_diff_indicator_width_on_hover: bool,
         gutter_element_hover_target: GutterHoverTarget,
         comment_save_position_id: String,
@@ -524,6 +572,7 @@ impl<V: EditorView> EditorWrapper<V> {
             state_handle,
             diff_navigation_state,
             focused_diff_line_range,
+            focused_line_number,
             click_handler,
             should_handle_scroll_wheel,
             child_max_z_index: None,
@@ -534,6 +583,7 @@ impl<V: EditorView> EditorWrapper<V> {
             gutter_element_hover_target,
             comment_box: None,
             saved_comments,
+            git_blame,
             comment_save_position_id,
             find_references_save_position_id,
             find_references_anchor: None,
@@ -691,8 +741,10 @@ impl<V: EditorView> EditorWrapper<V> {
 
                     elements.push(GutterElement {
                         element,
+                        blame_annotation: None,
                         height,
                         offset,
+                        content_width: Self::block_content_width(model, &**block),
                         hovered: range_hovered,
                         line,
                         element_type: GutterElementType::DiffHunk {
@@ -871,6 +923,19 @@ impl<V: EditorView> EditorWrapper<V> {
                 is_diff_line,
                 appearance,
             );
+            let blame_annotation = if self.focused_line_number == Some(current_line) {
+                self.git_blame.get(&current_line).map(|blame| {
+                    self.render_blame_annotation(
+                        blame,
+                        self.state_handle.blame_mouse_state(current_line),
+                        self.state_handle.blame_scroll_state(current_line),
+                        height,
+                        appearance,
+                    )
+                })
+            } else {
+                None
+            };
 
             let diff_hunk = if is_removal && self.diff_hunks_are_expanded() {
                 None
@@ -879,8 +944,10 @@ impl<V: EditorView> EditorWrapper<V> {
             };
             elements.push(GutterElement {
                 element,
+                blame_annotation,
                 height,
                 offset,
+                content_width: Self::block_content_width(model, &**block),
                 hovered: range_hovered,
                 // We can skip rendering this removal gutter element if its hunk is expanded since
                 // the gutter is rendered on the temporary block.
@@ -936,8 +1003,10 @@ impl<V: EditorView> EditorWrapper<V> {
 
         GutterElement {
             element,
+            blame_annotation: None,
             offset,
             height,
+            content_width: 0.,
             hovered: range_hovered,
             line: EditorLineLocation::Collapsed { line_range },
             element_type: GutterElementType::HiddenSection { expansion_type },
@@ -1022,6 +1091,258 @@ impl<V: EditorView> EditorWrapper<V> {
         }
 
         button.finish()
+    }
+
+    fn render_blame_annotation(
+        &self,
+        blame: &GitBlameLine,
+        mouse_state: MouseStateHandle,
+        scroll_state: ClippedScrollStateHandle,
+        line_height: f32,
+        appearance: &Appearance,
+    ) -> Box<dyn Element> {
+        let inline_text = blame.inline_text();
+        let author = blame.author.clone();
+        let time_ago = blame.time_ago.clone();
+        let summary = blame.summary.clone();
+        let full_message = blame.full_message.trim().to_string();
+        let short_commit = blame.short_commit_sha().to_string();
+        let commit_url = blame.commit_url.clone();
+        let pull_request_url = blame.pull_request_url.clone();
+
+        Hoverable::new(mouse_state, move |state| {
+            let theme = appearance.theme();
+            let text_color = if state.is_hovered() {
+                theme.main_text_color(theme.background())
+            } else {
+                theme.sub_text_color(theme.background()).with_opacity(65)
+            };
+
+            let label = ConstrainedBox::new(
+                Align::new(
+                    Container::new(
+                        Text::new_inline(
+                            inline_text.clone(),
+                            appearance.ui_font_family(),
+                            (appearance.ui_font_size() - 1.).max(10.),
+                        )
+                        .with_color(text_color.into())
+                        .finish(),
+                    )
+                    .with_padding_left(4.)
+                    .with_padding_right(4.)
+                    .finish(),
+                )
+                .left()
+                .finish(),
+            )
+            .with_width(BLAME_LABEL_MAX_WIDTH)
+            .with_height(line_height)
+            .finish();
+
+            let mut content = Flex::column()
+                .with_main_axis_size(MainAxisSize::Min)
+                .with_child(label);
+
+            if !state.is_hovered() {
+                return content.finish();
+            }
+
+            let card_background = theme.surface_2();
+            let card_text = theme.main_text_color(card_background);
+            let card_sub_text = theme.sub_text_color(card_background);
+            let description_line_height = appearance.ui_font_size() * 1.35;
+
+            let mut card_content = Flex::column()
+                .with_main_axis_size(MainAxisSize::Min)
+                .with_spacing(8.)
+                .with_child(
+                    Text::new(
+                        format!("{author} • {time_ago} • {short_commit}"),
+                        appearance.ui_font_family(),
+                        appearance.ui_font_size(),
+                    )
+                    .with_color(card_sub_text.into())
+                    .finish(),
+                )
+                .with_child(
+                    Text::new(
+                        summary.clone(),
+                        appearance.ui_font_family(),
+                        appearance.ui_font_size(),
+                    )
+                    .with_color(card_text.into())
+                    .soft_wrap(true)
+                    .finish(),
+                );
+
+            if !full_message.is_empty() && full_message != summary {
+                let description = Text::new(
+                    full_message.clone(),
+                    appearance.ui_font_family(),
+                    (appearance.ui_font_size() - 1.).max(10.),
+                )
+                .with_color(card_sub_text.into())
+                .soft_wrap(true)
+                .finish();
+                let description = ClippedScrollable::vertical(
+                    scroll_state.clone(),
+                    description,
+                    ScrollbarWidth::Auto,
+                    theme.nonactive_ui_detail().into(),
+                    theme.active_ui_detail().into(),
+                    warpui::elements::Fill::None,
+                )
+                .with_overlayed_scrollbar()
+                .finish();
+                card_content.add_child(
+                    ConstrainedBox::new(description)
+                        .with_max_height(description_line_height * BLAME_DESCRIPTION_MAX_LINES)
+                        .finish(),
+                );
+            }
+
+            let mut footer_links = Vec::new();
+            if let Some(url) = &pull_request_url {
+                footer_links.push(Self::render_blame_footer_link(
+                    "Pull request",
+                    url,
+                    Icon::Github,
+                    appearance,
+                ));
+            }
+            if let Some(url) = &commit_url {
+                footer_links.push(Self::render_blame_footer_link(
+                    "Commit",
+                    url,
+                    Icon::GitCommit,
+                    appearance,
+                ));
+            }
+            if !footer_links.is_empty() {
+                let footer_content = Container::new(
+                    Flex::row()
+                        .with_spacing(6.)
+                        .with_main_axis_size(MainAxisSize::Max)
+                        .with_main_axis_alignment(MainAxisAlignment::End)
+                        .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                        .with_children(footer_links)
+                        .finish(),
+                )
+                .with_vertical_padding(8.)
+                .with_horizontal_padding(12.)
+                .finish();
+                let footer = Container::new(
+                    ConstrainedBox::new(footer_content)
+                        .with_width(BLAME_CARD_WIDTH)
+                        .finish(),
+                )
+                .with_border(Border::top(1.).with_border_fill(theme.outline()))
+                .finish();
+
+                let card = Container::new(
+                    ConstrainedBox::new(
+                        Flex::column()
+                            .with_main_axis_size(MainAxisSize::Min)
+                            .with_child(
+                                Container::new(card_content.finish())
+                                    .with_uniform_padding(12.)
+                                    .finish(),
+                            )
+                            .with_child(footer)
+                            .finish(),
+                    )
+                    .with_width(BLAME_CARD_WIDTH)
+                    .finish(),
+                )
+                .with_background(card_background)
+                .with_border(Border::all(1.).with_border_fill(theme.outline()))
+                .with_corner_radius(CornerRadius::with_all(Radius::Pixels(8.)))
+                .finish();
+
+                content.add_child(Container::new(card).with_padding_top(4.).finish());
+            } else {
+                let card = Container::new(
+                    ConstrainedBox::new(
+                        Container::new(card_content.finish())
+                            .with_uniform_padding(12.)
+                            .finish(),
+                    )
+                    .with_width(BLAME_CARD_WIDTH)
+                    .finish(),
+                )
+                .with_background(card_background)
+                .with_border(Border::all(1.).with_border_fill(theme.outline()))
+                .with_corner_radius(CornerRadius::with_all(Radius::Pixels(8.)))
+                .finish();
+
+                content.add_child(Container::new(card).with_padding_top(4.).finish());
+            }
+
+            content.finish()
+        })
+        .with_hover_in_delay(Duration::from_millis(BLAME_POPUP_HOVER_DELAY_MS))
+        .with_defer_events_to_children()
+        .finish()
+    }
+
+
+    fn render_blame_footer_link(
+        label: &str,
+        url: &str,
+        icon: Icon,
+        appearance: &Appearance,
+    ) -> Box<dyn Element> {
+        let label = label.to_string();
+        let url = url.to_string();
+        Hoverable::new(MouseStateHandle::default(), move |state| {
+            let theme = appearance.theme();
+            let background = theme.surface_2();
+            let text_color = if state.is_hovered() {
+                theme.main_text_color(background)
+            } else {
+                theme.sub_text_color(background)
+            };
+
+            let row = Flex::row()
+                .with_spacing(6.)
+                .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                .with_child(
+                    ConstrainedBox::new(icon.to_warpui_icon(text_color).finish())
+                        .with_width(14.)
+                        .with_height(14.)
+                        .finish(),
+                )
+                .with_child(
+                    Text::new(
+                        label.clone(),
+                        appearance.ui_font_family(),
+                        (appearance.ui_font_size() - 1.).max(10.),
+                    )
+                    .with_color(text_color.into())
+                    .finish(),
+                )
+                .with_child(
+                    ConstrainedBox::new(Icon::LinkExternal.to_warpui_icon(text_color).finish())
+                        .with_width(12.)
+                        .with_height(12.)
+                        .finish(),
+                );
+
+            let mut container = Container::new(row.finish())
+                .with_vertical_padding(5.)
+                .with_horizontal_padding(8.)
+                .with_corner_radius(CornerRadius::with_all(Radius::Pixels(4.)));
+            if state.is_hovered() {
+                container = container.with_background(theme.surface_3().with_opacity(50));
+            }
+            container.finish()
+        })
+        .with_cursor(warpui::platform::Cursor::PointingHand)
+        .on_mouse_down(move |ctx, _app, _position| {
+            ctx.dispatch_typed_action(CodeEditorViewAction::OpenGitBlameUrl(url.clone()));
+        })
+        .finish()
     }
 
     /// Renders the plus button for adding a diff as Agent context.
@@ -1306,6 +1627,16 @@ impl<V: EditorView> Element for EditorWrapper<V> {
         if let Some(gutter_elements) = &mut gutter_elements {
             for gutter_element in gutter_elements {
                 let gutter_element_size = gutter_element.element.layout(constraint, ctx, app);
+                if let Some(blame_annotation) = &mut gutter_element.blame_annotation {
+                    blame_annotation.layout(
+                        SizeConstraint {
+                            min: Vector2F::zero(),
+                            max: vec2f(BLAME_CARD_WIDTH, 320.),
+                        },
+                        ctx,
+                        app,
+                    );
+                }
 
                 if FeatureFlag::InlineCodeReview.is_enabled() {
                     if let Some(comment_box) = &mut self.comment_box {
@@ -1334,6 +1665,13 @@ impl<V: EditorView> Element for EditorWrapper<V> {
 
     fn after_layout(&mut self, ctx: &mut AfterLayoutContext, app: &AppContext) {
         self.editor.after_layout(ctx, app);
+        if let Some(gutter_elements) = &mut self.gutter_elements {
+            for gutter_element in gutter_elements {
+                if let Some(blame_annotation) = &mut gutter_element.blame_annotation {
+                    blame_annotation.after_layout(ctx, app);
+                }
+            }
+        }
     }
 
     fn paint(&mut self, origin: Vector2F, ctx: &mut PaintContext, app: &AppContext) {
@@ -1383,6 +1721,7 @@ impl<V: EditorView> Element for EditorWrapper<V> {
 
         let diff_hunks_are_expanded = self.diff_hunks_are_expanded();
         let gutter_width = self.size_buffer().x();
+        let scroll_left = self.model().as_ref(app).viewport().scroll_left().as_f32();
         let gutter_bounds = RectF::new(origin, vec2f(gutter_width, wrapper_size.y()));
 
         // Track the offset and height of the gutter element under which we should render the
@@ -1509,6 +1848,33 @@ impl<V: EditorView> Element for EditorWrapper<V> {
 
             ctx.scene.stop_layer();
 
+            let appearance = Appearance::as_ref(app);
+            let char_width = appearance.monospace_font_size() * 0.6;
+            ctx.scene.start_layer(ClipBounds::BoundedByActiveLayerAnd(RectF::new(
+                origin,
+                wrapper_size,
+            )));
+            for gutter_element in gutter_elements.iter_mut() {
+                let Some(blame_annotation) = &mut gutter_element.blame_annotation else {
+                    continue;
+                };
+                let label_y = gutter_element.offset.as_f32();
+                let label_x = (gutter_width
+                    + gutter_element.content_width
+                    + BLAME_LABEL_PADDING_COLUMNS * char_width
+                    - scroll_left)
+                    .max(gutter_width + BLAME_LABEL_GAP);
+                if label_x + BLAME_CARD_WIDTH > wrapper_size.x() {
+                    continue;
+                }
+                blame_annotation.paint(
+                    origin + vec2f(label_x, label_y),
+                    ctx,
+                    app,
+                );
+            }
+            ctx.scene.stop_layer();
+
             if FeatureFlag::InlineCodeReview.is_enabled() {
                 if let Some(comment_box) = &mut self.comment_box {
                     if let Some((offset, height)) = inline_comment_gutter_element {
@@ -1577,6 +1943,12 @@ impl<V: EditorView> Element for EditorWrapper<V> {
             let hovered_range = self.state_handle.hovered_diff_hunk.lock().clone();
 
             for gutter_element in gutter_elements {
+                if let Some(blame_annotation) = &mut gutter_element.blame_annotation {
+                    if blame_annotation.dispatch_event(event, ctx, app) {
+                        gutter_handled = true;
+                    }
+                }
+
                 let should_dispatch = hovered_range
                     .as_ref()
                     .is_some_and(|hovered_line| hovered_line.is_same_line(&gutter_element.line));
@@ -1585,6 +1957,10 @@ impl<V: EditorView> Element for EditorWrapper<V> {
                     gutter_handled = true;
                 }
             }
+        }
+
+        if gutter_handled && matches!(event.raw_event(), Event::ScrollWheel { .. }) {
+            return true;
         }
 
         // Handle mouse events for hover state and clicks

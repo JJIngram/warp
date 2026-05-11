@@ -645,6 +645,7 @@ pub enum CodeEditorViewAction {
     RequestOpenSavedComment {
         uuid: CommentId,
     },
+    OpenGitBlameUrl(String),
     DeleteLineLeft,
     DeleteLineRight,
     DeleteWordLeft,
@@ -787,6 +788,7 @@ impl CodeEditorViewAction {
             | Self::RevertDiffHunk { .. }
             | Self::NewCommentOnLine { .. }
             | Self::RequestOpenSavedComment { .. }
+            | Self::OpenGitBlameUrl(_)
             | Self::MouseHovered { .. }
             | Self::MaybeClickOnHoveredLink(_)
             | Self::RightMouseDown { .. } => true,
@@ -1080,6 +1082,9 @@ impl TypedActionView for CodeEditorView {
                 if FeatureFlag::InlineCodeReview.is_enabled() {
                     ctx.emit(CodeEditorEvent::RequestOpenComment(*uuid))
                 }
+            }
+            OpenGitBlameUrl(url) => {
+                ctx.open_url(url);
             }
             MouseHovered {
                 offset,
